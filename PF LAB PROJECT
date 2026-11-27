@@ -1,0 +1,1037 @@
+//gcc tictactoe.c -o tictactoe.exe -mwindows -lgdi32
+//.\tictactoe.exe 
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+
+/* ---------------- constants ---------------- */
+#define WIN_W    900
+#define WIN_H    700
+#define PI       3.14159265358979f
+#define NSTARS   170
+#define NSHOOT   6
+#define NPART    420
+#define CELL     140
+#define BOARD_X  240
+#define BOARD_Y  170
+
+#define COL_X     RGB(0, 229, 255)
+#define COL_O     RGB(255, 70, 200)
+#define COL_GOLD  RGB(255, 214, 10)
+#define COL_WHITE RGB(255, 255, 255)
+#define COL_DIM   RGB(150, 160, 210)
+#define COL_CELL  RGB(12, 14, 44)
+#define COL_RED   RGB(255, 60, 90)
+
+typedef enum { SCR_MENU, SCR_GAME } Screen;
+typedef enum { MODE_PVP, MODE_EASY, MODE_MED, MODE_HARD } Mode;
+
+typedef struct { float x, y, speed, size, phase; } Star;
+typedef struct { float x, y, vx, vy, life; int active; } Shoot;
+typedef struct { float x, y, vx, vy, life, size; COLORREF c; int active; } Part;
+typedef struct { int x, y, w, h; const char *label; COLORREF col; float hov; } Btn;
+
+/* ---------------- globals ---------------- */
+static HWND    hwnd;
+static HDC     mem;
+static HBITMAP bmp;
+static HDC     bgDC;            /* cached gradient background */
+static HBITMAP bgBmp;
+static HFONT   fTitle, fBig, fMid, fSmall, fScore;
+
+static Star  stars[NSTARS];
+static Shoot shoots[NSHOOT];
+static Part  parts[NPART];
+
+static float  t = 0.f;          /* global time           */
+static float  st = 0.f;         /* time since screen change */
+static int    mx = 0, my = 0;   /* mouse position (in 900x700 game space) */
+static Screen screen = SCR_MENU;
+static Mode   mode = MODE_PVP;
+static int    soundOn = 1;
+
+/* fullscreen scaling: game is drawn at 900x700 then stretched to the screen */
+static int   scrW = WIN_W, scrH = WIN_H;
+static int   offX = 0, offY = 0;
+static float scl = 1.f;
+
+/* game state */
+static int   board[9];          /* 0 empty, 1 = X, 2 = O */
+static float anim[9];
+static int   hist[9], hcount;
+static int   turn, roundNo, winner, winLine, confetti;
+static float winAnim, aiDelay;
+static float ovT;               /* time since the round ended (end screen timer) */
+static int   scores[3];         /* X, O, draws */
+
+static const int LINES[8][3] = {
+    {0,1,2},{3,4,5},{6,7,8},{0,3,6},{1,4,7},{2,5,8},{0,4,8},{2,4,6}
+};
+static const char *modeName[] = {
+    "2 PLAYERS", "VS CPU  -  EASY", "VS CPU  -  MEDIUM", "VS CPU  -  IMPOSSIBLE"
+};
+
+static Btn menuBtns[5] = {
+    {280, 300, 340, 56, "2 PLAYERS",           COL_X,            0},
+    {280, 372, 340, 56, "VS CPU - EASY",       RGB(80,255,150),  0},
+    {280, 444, 340, 56, "VS CPU - MEDIUM",     COL_GOLD,         0},
+    {280, 516, 340, 56, "VS CPU - IMPOSSIBLE", RGB(255,80,120),  0},
+    {280, 588, 340, 56, "QUIT",                RGB(150,160,200), 0}
+};
+static char sndLabel[32] = "SOUND: ON  [S]";
+static Btn gameBtns[4] = {
+    {169, 640, 130, 40, "RESTART [R]", COL_X,           0},
+    {313, 640, 130, 40, "UNDO [U]",    COL_GOLD,        0},
+    {457, 640, 130, 40, "MENU [M]",    COL_O,           0},
+    {601, 640, 130, 40, sndLabel,      RGB(80,255,150), 0}
+};
+/* buttons inside the end-of-round screen */
+static Btn ovBtns[2] = {
+    {235, 520, 210, 46, "NEXT ROUND [SPACE]", COL_X, 0},
+    {455, 520, 210, 46, "MENU [M]",           COL_O, 0}
+};
+
+/* ============================================================
+ *                    SMALL HELPER FUNCTIONS
+ * ============================================================ */
+static float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
+static float frand(void) { return rand() / (float)RAND_MAX; }
+static float easeOut(float k) { k = clampf(k, 0, 1); return 1 - (1 - k) * (1 - k) * (1 - k); }
+static float easeOutBack(float k) {
+    k = clampf(k, 0, 1);
+    float c1 = 1.70158f, c3 = c1 + 1, u = k - 1;
+    return 1 + c3 * u * u * u + c1 * u * u;
+}
+/* deterministic pseudo random (used for glitch / rain so it doesn't disturb rand()) */
+static float hash1(int n) {
+    unsigned h = (unsigned)n * 2654435761u;
+    h ^= h >> 13; h *= 1274126177u; h ^= h >> 16;
+    return (h & 0xffff) / 65535.f;
+}
+
+static COLORREF mix(COLORREF a, COLORREF b, float k) {
+    k = clampf(k, 0.f, 1.f);
+    int ar = GetRValue(a), ag = GetGValue(a), ab = GetBValue(a);
+    int br = GetRValue(b), bg = GetGValue(b), bb = GetBValue(b);
+    return RGB((int)(ar + (br - ar) * k), (int)(ag + (bg - ag) * k), (int)(ab + (bb - ab) * k));
+}
+static COLORREF bgAt(int y) { return mix(RGB(5, 5, 20), RGB(22, 8, 44), y / (float)WIN_H); }
+
+/* ---------------- sound (runs in its own thread) ---------------- */
+static DWORD WINAPI toneThread(LPVOID p) {
+    int *a = (int *)p;
+    for (int i = 0; a[i * 2 + 1] > 0; i++) Beep(a[i * 2], a[i * 2 + 1]);
+    free(a);
+    return 0;
+}
+static void playSeq(const int *pairs, int n) {
+    if (!soundOn) return;
+    int *a = (int *)malloc(sizeof(int) * (n * 2 + 2));
+    if (!a) return;
+    memcpy(a, pairs, sizeof(int) * n * 2);
+    a[n * 2] = 0; a[n * 2 + 1] = 0;
+    HANDLE h = CreateThread(NULL, 0, toneThread, a, 0, NULL);
+    if (h) CloseHandle(h); else free(a);
+}
+static void beep1(int f, int d) { int s[2] = { f, d }; playSeq(s, 1); }
+
+/* ---------------- drawing primitives ---------------- */
+static void fillEllipse(HDC dc, int l, int tp, int r, int b, COLORREF c) {
+    HBRUSH br = CreateSolidBrush(c);
+    HPEN pn = CreatePen(PS_SOLID, 1, c);
+    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pn);
+    Ellipse(dc, l, tp, r, b);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(br); DeleteObject(pn);
+}
+static void fillCircle(HDC dc, int cx, int cy, int r, COLORREF c) {
+    fillEllipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1, c);
+}
+static HPEN thickPen(int w, COLORREF c) {
+    LOGBRUSH lb; lb.lbStyle = BS_SOLID; lb.lbColor = c; lb.lbHatch = 0;
+    return ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND, w, &lb, 0, NULL);
+}
+static void line(HDC dc, float x1, float y1, float x2, float y2, int w, COLORREF c) {
+    HPEN p = thickPen(w, c);
+    HGDIOBJ o = SelectObject(dc, p);
+    MoveToEx(dc, (int)x1, (int)y1, NULL);
+    LineTo(dc, (int)x2, (int)y2);
+    SelectObject(dc, o); DeleteObject(p);
+}
+static void glowLine(HDC dc, float x1, float y1, float x2, float y2, int w, COLORREF c) {
+    line(dc, x1, y1, x2, y2, w + 14, mix(COL_CELL, c, 0.12f));
+    line(dc, x1, y1, x2, y2, w + 8,  mix(COL_CELL, c, 0.25f));
+    line(dc, x1, y1, x2, y2, w + 3,  mix(COL_CELL, c, 0.50f));
+    line(dc, x1, y1, x2, y2, w, c);
+}
+static void rrect(HDC dc, int l, int tp, int r, int b, int rad, COLORREF fill, COLORREF border, int bw, int noFill) {
+    HBRUSH br = noFill ? (HBRUSH)GetStockObject(NULL_BRUSH) : CreateSolidBrush(fill);
+    HPEN pn = CreatePen(PS_SOLID, bw, border);
+    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pn);
+    RoundRect(dc, l, tp, r, b, rad, rad);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(pn);
+    if (!noFill) DeleteObject(br);
+}
+static void fillPoly(HDC dc, const POINT *p, int n, COLORREF fill, COLORREF border) {
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pn = CreatePen(PS_SOLID, 2, border);
+    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pn);
+    Polygon(dc, p, n);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(br); DeleteObject(pn);
+}
+static void drawStar(HDC dc, int cx, int cy, float R, float rot, COLORREF fill, COLORREF border) {
+    POINT p[10];
+    for (int i = 0; i < 10; i++) {
+        float r = (i & 1) ? R * 0.45f : R;
+        float a = rot - PI / 2 + i * PI / 5;
+        p[i].x = cx + (int)(cosf(a) * r);
+        p[i].y = cy + (int)(sinf(a) * r);
+    }
+    fillPoly(dc, p, 10, fill, border);
+}
+
+/* ---------------- text ---------------- */
+static void textC(HDC dc, HFONT f, const char *s, int cx, int cy, COLORREF c) {
+    RECT r = { cx - 450, cy - 50, cx + 450, cy + 50 };
+    SelectObject(dc, f);
+    SetTextColor(dc, c);
+    DrawTextA(dc, s, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+}
+static void glowTextC(HDC dc, HFONT f, const char *s, int cx, int cy, COLORREF c) {
+    COLORREF g = mix(bgAt(cy), c, 0.28f);
+    textC(dc, f, s, cx - 2, cy, g); textC(dc, f, s, cx + 2, cy, g);
+    textC(dc, f, s, cx, cy - 2, g); textC(dc, f, s, cx, cy + 2, g);
+    textC(dc, f, s, cx, cy, c);
+}
+
+/* ---------------- X and O marks ---------------- */
+static void drawX(HDC dc, int cx, int cy, int m, float p, COLORREF col, int glow) {
+    float a = clampf(p * 2, 0, 1), b = clampf(p * 2 - 1, 0, 1);
+    if (a > 0.01f) {
+        if (glow) glowLine(dc, cx - m, cy - m, cx - m + 2 * m * a, cy - m + 2 * m * a, 6, col);
+        else line(dc, cx - m, cy - m, cx - m + 2 * m * a, cy - m + 2 * m * a, 5, col);
+    }
+    if (b > 0.01f) {
+        if (glow) glowLine(dc, cx + m, cy - m, cx + m - 2 * m * b, cy - m + 2 * m * b, 6, col);
+        else line(dc, cx + m, cy - m, cx + m - 2 * m * b, cy - m + 2 * m * b, 5, col);
+    }
+}
+static void drawO(HDC dc, int cx, int cy, int r, float p, COLORREF col, int glow) {
+    int steps = (int)(56 * p);
+    if (steps < 2) return;
+    int layers = glow ? 4 : 1;
+    static const int   addW[4] = { 14, 8, 3, 0 };
+    static const float alp[4]  = { 0.12f, 0.25f, 0.5f, 1.f };
+    for (int L = 0; L < layers; L++) {
+        int w = glow ? 6 + addW[L] : 5;
+        COLORREF c = glow ? mix(COL_CELL, col, alp[L]) : col;
+        HPEN pn = thickPen(w, c);
+        HGDIOBJ o = SelectObject(dc, pn);
+        MoveToEx(dc, cx, cy - r, NULL);
+        for (int i = 1; i <= steps; i++) {
+            float a = -PI / 2 + 2 * PI * p * i / steps;
+            LineTo(dc, cx + (int)(cosf(a) * r), cy + (int)(sinf(a) * r));
+        }
+        SelectObject(dc, o); DeleteObject(pn);
+    }
+}
+
+/* ---------------- planets ---------------- */
+static void ringArc(HDC dc, int cx, int cy, int rx, int ry, int upper, COLORREF c) {
+    HPEN p = thickPen(6, c);
+    HGDIOBJ o = SelectObject(dc, p);
+    if (upper) Arc(dc, cx - rx, cy - ry, cx + rx, cy + ry, cx + rx, cy, cx - rx, cy);
+    else       Arc(dc, cx - rx, cy - ry, cx + rx, cy + ry, cx - rx, cy, cx + rx, cy);
+    SelectObject(dc, o); DeleteObject(p);
+}
+static void drawPlanet(HDC dc, int cx, int cy, int R, COLORREF light, COLORREF dark, int ring, COLORREF rc) {
+    int rx = (int)(R * 1.7f), ry = (int)(R * 0.33f);
+    if (ring) ringArc(dc, cx, cy, rx, ry, 1, rc);
+    for (int i = 0; i < R; i += 2) {
+        float k = i / (float)R;
+        fillCircle(dc, cx - (int)(i * 0.35f), cy - (int)(i * 0.35f), R - i, mix(dark, light, k));
+    }
+    if (ring) ringArc(dc, cx, cy, rx, ry, 0, rc);
+}
+static void drawMoon(HDC dc, int cx, int cy, int R) {
+    float a = t * 0.9f;
+    int mxp = cx + (int)(cosf(a) * R * 2.3f);
+    int myp = cy + (int)(sinf(a) * R * 0.7f);
+    int r = R / 5 + 3;
+    for (int i = 0; i < r; i++)
+        fillCircle(dc, mxp - i / 3, myp - i / 3, r - i, mix(RGB(70, 70, 90), RGB(230, 230, 245), i / (float)r));
+}
+
+/* ---------------- particles ---------------- */
+static void burst(int n, float x, float y, COLORREF base, float spd) {
+    for (int k = 0; k < n; k++) {
+        for (int i = 0; i < NPART; i++) {
+            if (parts[i].active) continue;
+            float a = frand() * 2 * PI, s = 60 + frand() * spd;
+            parts[i].active = 1;
+            parts[i].x = x; parts[i].y = y;
+            parts[i].vx = cosf(a) * s; parts[i].vy = sinf(a) * s - spd * 0.3f;
+            parts[i].life = 1.0f + frand() * 1.4f;
+            parts[i].size = 2 + (float)(rand() % 4);
+            int r = rand() % 4;
+            parts[i].c = r == 0 ? COL_GOLD : (r == 1 ? COL_WHITE : base);
+            break;
+        }
+    }
+}
+
+/* ============================================================
+ *                        GAME LOGIC
+ * ============================================================ */
+static int findWin(int *li) {
+    for (int i = 0; i < 8; i++) {
+        int a = LINES[i][0], b = LINES[i][1], c = LINES[i][2];
+        if (board[a] && board[a] == board[b] && board[b] == board[c]) {
+            if (li) *li = i;
+            return board[a];
+        }
+    }
+    return 0;
+}
+static int isFull(void) {
+    for (int i = 0; i < 9; i++) if (!board[i]) return 0;
+    return 1;
+}
+static int humanTurn(void) { return mode == MODE_PVP || turn == 1; }
+
+/* did a human win? (any player in PVP, or "you" vs CPU) */
+static int humanWon(void) { return winner == 1 || (winner == 2 && mode == MODE_PVP); }
+/* did the CPU beat the player? */
+static int cpuWon(void)   { return winner == 2 && mode != MODE_PVP; }
+/* how long to wait before the end screen pops up */
+static float ovDelay(void) { return winner == 3 ? 0.6f : 1.1f; }
+/* end screen is fully shown and its buttons can be clicked */
+static int overlayReady(void) { return winner && (ovT - ovDelay()) > 1.0f; }
+
+/* Minimax: CPU is player 2 (maximiser), human is player 1 */
+static int minimax(int player, int depth) {
+    int w = findWin(NULL);
+    if (w == 2) return 10 - depth;
+    if (w == 1) return depth - 10;
+    if (isFull()) return 0;
+    int best = (player == 2) ? -100 : 100;
+    for (int i = 0; i < 9; i++) {
+        if (board[i]) continue;
+        board[i] = player;
+        int s = minimax(3 - player, depth + 1);
+        board[i] = 0;
+        if (player == 2) { if (s > best) best = s; }
+        else             { if (s < best) best = s; }
+    }
+    return best;
+}
+static int bestMove(void) {
+    int e[9], n = 0;
+    for (int i = 0; i < 9; i++) if (!board[i]) e[n++] = i;
+    if (n == 0) return -1;
+    if (mode == MODE_EASY) return e[rand() % n];
+    if (mode == MODE_MED) {
+        for (int p = 2; p >= 1; p--)                 /* win first, then block */
+            for (int k = 0; k < n; k++) {
+                board[e[k]] = p;
+                int w = findWin(NULL);
+                board[e[k]] = 0;
+                if (w == p) return e[k];
+            }
+        if (!board[4] && rand() % 2) return 4;
+        return e[rand() % n];
+    }
+    int best = -1000, cand[9], nc = 0;               /* impossible */
+    for (int k = 0; k < n; k++) {
+        board[e[k]] = 2;
+        int s = minimax(1, 1);
+        board[e[k]] = 0;
+        if (s > best) { best = s; nc = 0; }
+        if (s == best) cand[nc++] = e[k];
+    }
+    return cand[rand() % nc];
+}
+
+static int cellCX(int i) { return BOARD_X + (i % 3) * CELL + CELL / 2; }
+static int cellCY(int i) { return BOARD_Y + (i / 3) * CELL + CELL / 2; }
+static int cellAt(int x, int y) {
+    if (x < BOARD_X || y < BOARD_Y || x >= BOARD_X + 3 * CELL || y >= BOARD_Y + 3 * CELL) return -1;
+    return ((y - BOARD_Y) / CELL) * 3 + (x - BOARD_X) / CELL;
+}
+
+static void startRound(void) {
+    memset(board, 0, sizeof(board));
+    for (int i = 0; i < 9; i++) anim[i] = 1.f;
+    hcount = 0; winner = 0; winLine = -1; winAnim = 0; confetti = 0;
+    ovT = 0.f;
+    roundNo++;
+    turn = (roundNo & 1) ? 1 : 2;       /* starter alternates every round */
+    aiDelay = 0.8f;
+    st = 0.f;
+}
+static void startGame(Mode m) {
+    mode = m; screen = SCR_GAME; st = 0.f;
+    memset(scores, 0, sizeof(scores));
+    memset(parts, 0, sizeof(parts));
+    roundNo = 0;
+    startRound();
+}
+static void place(int i) {
+    static const int SND_WIN[8]  = { 523,100, 659,100, 784,100, 1047,240 };
+    static const int SND_LOSE[8] = { 420,160, 350,160, 280,160, 170,420 };
+    static const int SND_DRAW[4] = { 300,120, 240,220 };
+    board[i] = turn; anim[i] = 0.f; hist[hcount++] = i;
+    beep1(turn == 1 ? 660 : 520, 60);
+    burst(14, (float)cellCX(i), (float)cellCY(i), turn == 1 ? COL_X : COL_O, 220.f);
+    int li;
+    int w = findWin(&li);
+    if (w) {
+        winner = w; winLine = li; winAnim = -0.35f; scores[w - 1]++;
+        if (w == 2 && mode != MODE_PVP) playSeq(SND_LOSE, 4);   /* sad sound when CPU wins */
+        else                            playSeq(SND_WIN, 4);
+    } else if (isFull()) {
+        winner = 3; winAnim = -0.2f; scores[2]++;
+        playSeq(SND_DRAW, 2);
+    } else {
+        turn = 3 - turn;
+        aiDelay = 0.55f + frand() * 0.4f;
+    }
+}
+static void undoMove(void) {
+    if (winner || hcount == 0) return;
+    if (mode != MODE_PVP) {
+        int hasX = 0;
+        for (int i = 0; i < 9; i++) if (board[i] == 1) hasX = 1;
+        if (!hasX) return;
+    }
+    while (hcount > 0) {
+        int i = hist[--hcount];
+        int m = board[i];
+        board[i] = 0; anim[i] = 1.f; turn = m;
+        if (mode == MODE_PVP || m == 1) break;
+    }
+    aiDelay = 0.5f;
+    beep1(400, 50);
+}
+static void toMenu(void) { screen = SCR_MENU; st = 0.f; }
+
+/* ============================================================
+ *                           UPDATE
+ * ============================================================ */
+static int hit(const Btn *b) { return mx >= b->x && mx < b->x + b->w && my >= b->y && my < b->y + b->h; }
+
+static void update(float dt) {
+    t += dt; st += dt;
+
+    /* stars */
+    for (int i = 0; i < NSTARS; i++) {
+        stars[i].y += stars[i].speed * dt;
+        stars[i].x -= stars[i].speed * 0.25f * dt;
+        if (stars[i].y > WIN_H) { stars[i].y = 0; stars[i].x = frand() * WIN_W; }
+        if (stars[i].x < 0) stars[i].x += WIN_W;
+    }
+    /* shooting stars */
+    if (rand() % 90 == 0) {
+        for (int i = 0; i < NSHOOT; i++) if (!shoots[i].active) {
+            shoots[i].active = 1;
+            shoots[i].x = WIN_W * 0.3f + frand() * WIN_W * 0.8f; shoots[i].y = -10;
+            shoots[i].vx = -(350 + frand() * 400); shoots[i].vy = 220 + frand() * 250;
+            shoots[i].life = 1.6f;
+            break;
+        }
+    }
+    for (int i = 0; i < NSHOOT; i++) if (shoots[i].active) {
+        shoots[i].x += shoots[i].vx * dt; shoots[i].y += shoots[i].vy * dt;
+        shoots[i].life -= dt;
+        if (shoots[i].life <= 0 || shoots[i].y > WIN_H + 20) shoots[i].active = 0;
+    }
+    /* particles */
+    for (int i = 0; i < NPART; i++) if (parts[i].active) {
+        parts[i].vy += 380 * dt;
+        parts[i].x += parts[i].vx * dt; parts[i].y += parts[i].vy * dt;
+        parts[i].life -= dt;
+        if (parts[i].life <= 0) parts[i].active = 0;
+    }
+
+    /* button hover smoothing */
+    float k = clampf(dt * 12, 0, 1);
+    if (screen == SCR_MENU) {
+        for (int i = 0; i < 5; i++) menuBtns[i].hov += ((hit(&menuBtns[i]) ? 1.f : 0.f) - menuBtns[i].hov) * k;
+    } else {
+        sprintf(sndLabel, soundOn ? "SOUND: ON  [S]" : "SOUND: OFF [S]");
+        for (int i = 0; i < 4; i++) gameBtns[i].hov += ((hit(&gameBtns[i]) ? 1.f : 0.f) - gameBtns[i].hov) * k;
+        for (int i = 0; i < 2; i++) ovBtns[i].hov += (((winner && hit(&ovBtns[i])) ? 1.f : 0.f) - ovBtns[i].hov) * k;
+
+        for (int i = 0; i < 9; i++) anim[i] = clampf(anim[i] + dt * 2.8f, 0, 1);
+        if (winner) {
+            winAnim += dt * 1.8f;
+            ovT += dt;
+            if (winner != 3 && winAnim > 0 && !confetti) {
+                confetti = 1;
+                if (humanWon()) burst(170, WIN_W / 2.f, 330.f, winner == 1 ? COL_X : COL_O, 520.f);
+            }
+            /* confetti rain while the VICTORY screen is up */
+            if (humanWon() && ovT > ovDelay() && rand() % 3 == 0)
+                burst(1, frand() * WIN_W, -5.f, (rand() & 1) ? COL_X : COL_O, 120.f);
+        } else if (!humanTurn()) {
+            aiDelay -= dt;
+            if (aiDelay <= 0) { int m = bestMove(); if (m >= 0) place(m); }
+        }
+    }
+}
+
+/* ============================================================
+ *                          RENDERING
+ * ============================================================ */
+static void drawBackground(HDC dc) {
+    BitBlt(dc, 0, 0, WIN_W, WIN_H, bgDC, 0, 0, SRCCOPY);
+    /* nebulae */
+    struct { float x, y, R; COLORREF c; } neb[2] = {
+        { 190 + sinf(t * 0.2f) * 40, 520, 230, RGB(120, 40, 190) },
+        { 720 + cosf(t * 0.25f) * 40, 140, 200, RGB(30, 90, 200) }
+    };
+    for (int n = 0; n < 2; n++)
+        for (int r = (int)neb[n].R; r > 12; r -= (int)(neb[n].R / 11)) {
+            float k = 1.f - r / neb[n].R;
+            fillCircle(dc, (int)neb[n].x, (int)neb[n].y, r, mix(bgAt((int)neb[n].y), neb[n].c, k * k * 0.5f));
+        }
+    /* stars */
+    for (int i = 0; i < NSTARS; i++) {
+        Star *s = &stars[i];
+        float tw = 0.55f + 0.45f * sinf(t * (1.5f + s->phase) + s->phase * 10);
+        COLORREF c = mix(RGB(70, 80, 130), COL_WHITE, tw * clampf(s->size / 2.2f, 0.3f, 1));
+        if (s->size < 1.2f) SetPixelV(dc, (int)s->x, (int)s->y, c);
+        else {
+            fillCircle(dc, (int)s->x, (int)s->y, 1, c);
+            if (s->size > 2.2f) {
+                int L = (int)(3 + tw * 3);
+                line(dc, s->x - L, s->y, s->x + L, s->y, 1, mix(bgAt((int)s->y), c, 0.5f));
+                line(dc, s->x, s->y - L, s->x, s->y + L, 1, mix(bgAt((int)s->y), c, 0.5f));
+            }
+        }
+    }
+    /* shooting stars */
+    for (int i = 0; i < NSHOOT; i++) if (shoots[i].active) {
+        Shoot *s = &shoots[i];
+        for (int k = 0; k < 6; k++) {
+            float a = k * 0.025f, b = (k + 1) * 0.025f;
+            line(dc, s->x - s->vx * a, s->y - s->vy * a, s->x - s->vx * b, s->y - s->vy * b,
+                 3 - k / 2, mix(bgAt((int)s->y), COL_WHITE, 1.f - k / 6.f));
+        }
+    }
+}
+
+static void drawParticles(HDC dc) {
+    for (int i = 0; i < NPART; i++) if (parts[i].active) {
+        Part *p = &parts[i];
+        fillCircle(dc, (int)p->x, (int)p->y, (int)p->size, mix(bgAt((int)p->y), p->c, clampf(p->life, 0, 1)));
+    }
+}
+
+static void drawBtn(HDC dc, Btn *b, int ox, int oy, HFONT f) {
+    int grow = (int)(b->hov * 6);
+    int l = b->x + ox - grow, r = b->x + b->w + ox + grow;
+    int tp = b->y + oy - grow / 2, bt = b->y + b->h + oy + grow / 2;
+    COLORREF fill = mix(RGB(12, 14, 40), b->col, 0.10f + 0.22f * b->hov);
+    if (b->hov > 0.05f) {
+        rrect(dc, l - 6, tp - 6, r + 6, bt + 6, 26, 0, mix(bgAt(b->y), b->col, 0.12f * b->hov), 2, 1);
+        rrect(dc, l - 3, tp - 3, r + 3, bt + 3, 24, 0, mix(bgAt(b->y), b->col, 0.30f * b->hov), 2, 1);
+    }
+    rrect(dc, l, tp, r, bt, 20, fill, mix(RGB(50, 60, 120), b->col, 0.5f + 0.5f * b->hov), 2, 0);
+    textC(dc, f, b->label, (l + r) / 2, (tp + bt) / 2, mix(RGB(205, 215, 255), COL_WHITE, b->hov));
+}
+
+static void drawMenu(HDC dc) {
+    drawPlanet(dc, 770, 540, 85, RGB(255, 170, 90), RGB(80, 20, 50), 1, RGB(230, 200, 150));
+    drawMoon(dc, 770, 540, 85);
+    drawPlanet(dc, 90, 215, 34, RGB(120, 220, 255), RGB(10, 40, 90), 0, 0);
+
+    float bob = sinf(t * 1.5f) * 5.f;
+    float e = easeOut(st / 0.7f);
+    COLORREF c1 = mix(COL_X, COL_O, 0.5f + 0.5f * sinf(t));
+    glowTextC(dc, fTitle, "SPACE", 450, (int)(85 + bob - (1 - e) * 120), COL_X);
+    glowTextC(dc, fTitle, "TIC TAC TOE", 450, (int)(160 + bob - (1 - e) * 120), c1);
+    textC(dc, fSmall, "PF LAB PROJECT   |   WRITTEN IN PURE C", 450, 228, COL_DIM);
+
+    int by = (int)(bob * 2);
+    drawX(dc, 130, 420 + by, 28, 1, COL_X, 1);
+    drawO(dc, 130, 540 - by, 28, 1, COL_O, 1);
+
+    for (int i = 0; i < 5; i++) {
+        float p = easeOut((st - i * 0.09f) / 0.5f);
+        drawBtn(dc, &menuBtns[i], -(int)((1 - p) * 700), 0, fMid);
+    }
+    textC(dc, fSmall, "Mouse: click   |   Keys: 1-4 start game, ESC quit", 450, 672, mix(bgAt(672), COL_DIM, 0.8f));
+}
+
+static void drawPanel(HDC dc, int x, int y, int w, int h, const char *name, int score, int who, int active) {
+    COLORREF col = who == 1 ? COL_X : COL_O;
+    float pulse = 0.5f + 0.5f * sinf(t * 5);
+    COLORREF border = active ? mix(RGB(40, 48, 110), col, 0.5f + 0.5f * pulse) : RGB(40, 48, 110);
+    rrect(dc, x, y, x + w, y + h, 24, RGB(10, 12, 38), border, active ? 3 : 2, 0);
+    if (who == 1) drawX(dc, x + w / 2, y + 52, 20, 1, col, 1);
+    else          drawO(dc, x + w / 2, y + 52, 20, 1, col, 1);
+    textC(dc, fSmall, name, x + w / 2, y + 102, mix(COL_DIM, col, 0.5f));
+    char b[16]; sprintf(b, "%d", score);
+    glowTextC(dc, fScore, b, x + w / 2, y + 152, col);
+}
+
+static void drawHeader(HDC dc) {
+    char buf[64]; COLORREF col;
+    if (winner == 0) {
+        col = turn == 1 ? COL_X : COL_O;
+        if (mode == MODE_PVP) sprintf(buf, "PLAYER %c'S TURN", turn == 1 ? 'X' : 'O');
+        else if (turn == 1)   strcpy(buf, "YOUR TURN");
+        else { int d = (int)(t * 3) % 4; sprintf(buf, "CPU THINKING%.*s", d, "..."); }
+    } else if (winner == 3) {
+        strcpy(buf, "IT'S A DRAW!"); col = COL_GOLD;
+    } else {
+        col = COL_GOLD;
+        if (mode == MODE_PVP) sprintf(buf, "PLAYER %c WINS!", winner == 1 ? 'X' : 'O');
+        else strcpy(buf, winner == 1 ? "YOU WIN!" : "CPU WINS!");
+    }
+    float pulse = 0.5f + 0.5f * sinf(t * 4);
+    glowTextC(dc, fBig, buf, 450, 48, mix(col, COL_WHITE, pulse * 0.25f));
+    int uw = 110 + (int)(pulse * 40);
+    glowLine(dc, 450 - uw, 86, 450 + uw, 86, 2, col);
+    if (winner) {
+        if (pulse > 0.2f) textC(dc, fSmall, "Click a button or press SPACE for next round", 450, 122, COL_WHITE);
+    } else {
+        char sub[96]; sprintf(sub, "ROUND %d   |   %s", roundNo, modeName[mode]);
+        textC(dc, fSmall, sub, 450, 122, COL_DIM);
+    }
+}
+
+static void perimPoint(float u, float *x, float *y) {
+    float s = CELL * 3 + 28.f, d = (u - floorf(u)) * 4 * s;
+    float x0 = BOARD_X - 14.f, y0 = BOARD_Y - 14.f;
+    if (d < s)          { *x = x0 + d;           *y = y0; }
+    else if (d < 2 * s) { *x = x0 + s;           *y = y0 + (d - s); }
+    else if (d < 3 * s) { *x = x0 + s - (d - 2 * s); *y = y0 + s; }
+    else                { *x = x0;               *y = y0 + s - (d - 3 * s); }
+}
+
+/* ============================================================
+ *              END-OF-ROUND SCREENS (WIN / LOSE / DRAW)
+ * ============================================================ */
+
+/* golden trophy for the victory screen */
+static void drawTrophy(HDC dc, int cx, int cy) {
+    COLORREF g = COL_GOLD, gd = RGB(200, 140, 0);
+    /* handles */
+    HPEN hp = thickPen(7, gd);
+    HGDIOBJ o = SelectObject(dc, hp);
+    Arc(dc, cx - 62, cy - 42, cx - 22, cy - 2, cx - 42, cy - 42, cx - 42, cy - 2);
+    Arc(dc, cx + 22, cy - 42, cx + 62, cy - 2, cx + 42, cy - 2, cx + 42, cy - 42);
+    SelectObject(dc, o); DeleteObject(hp);
+    /* cup */
+    POINT cup[4] = { {cx - 40, cy - 50}, {cx + 40, cy - 50}, {cx + 28, cy + 8}, {cx - 28, cy + 8} };
+    fillPoly(dc, cup, 4, g, gd);
+    rrect(dc, cx - 46, cy - 58, cx + 46, cy - 46, 6, g, gd, 2, 0);
+    /* stem + base */
+    rrect(dc, cx - 8, cy + 8, cx + 8, cy + 30, 4, gd, gd, 2, 0);
+    rrect(dc, cx - 30, cy + 30, cx + 30, cy + 46, 8, g, gd, 2, 0);
+    /* shine + star */
+    line(dc, (float)(cx - 28), (float)(cy - 40), (float)(cx - 20), (float)(cy - 6), 3, mix(g, COL_WHITE, 0.7f));
+    drawStar(dc, cx, cy - 24, 14, sinf(t * 2) * 0.3f, COL_WHITE, gd);
+}
+
+/* smug laughing robot for the defeat screen */
+static void drawRobot(HDC dc, int cx, int cy) {
+    float lau = t * 10.f;
+    int hy = cy + (int)(sinf(lau) * 3);
+    COLORREF metal = RGB(150, 160, 220);
+    /* antenna with blinking bulb */
+    line(dc, (float)cx, (float)(hy - 45), (float)cx, (float)(hy - 68), 3, metal);
+    fillCircle(dc, cx, hy - 72, 7, sinf(t * 8) > 0 ? COL_RED : RGB(90, 20, 30));
+    /* ears */
+    rrect(dc, cx - 70, hy - 15, cx - 58, hy + 15, 4, RGB(70, 80, 130), metal, 2, 0);
+    rrect(dc, cx + 58, hy - 15, cx + 70, hy + 15, 4, RGB(70, 80, 130), metal, 2, 0);
+    /* head */
+    rrect(dc, cx - 60, hy - 45, cx + 60, hy + 45, 22, RGB(40, 48, 100), metal, 3, 0);
+    /* happy "^ ^" glowing eyes */
+    for (int e = -1; e <= 1; e += 2) {
+        int ex = cx + e * 30, ey = hy - 12;
+        glowLine(dc, (float)(ex - 11), (float)(ey + 7), (float)ex, (float)(ey - 7), 4, COL_RED);
+        glowLine(dc, (float)ex, (float)(ey - 7), (float)(ex + 11), (float)(ey + 7), 4, COL_RED);
+    }
+    /* laughing mouth with teeth */
+    int mh = 8 + (int)(fabsf(sinf(lau)) * 14);
+    rrect(dc, cx - 34, hy + 14, cx + 34, hy + 14 + mh, 6, RGB(8, 6, 20), COL_RED, 2, 0);
+    for (int k = 1; k <= 6; k++) {
+        float x = (float)(cx - 34 + k * 68 / 7);
+        line(dc, x, (float)(hy + 16), x, (float)(hy + 12 + mh), 2, RGB(230, 230, 255));
+    }
+    textC(dc, fSmall, "HA! HA! HA!", cx + 100, hy - 48 + (int)(sinf(t * 6) * 5), COL_RED);
+}
+
+static void drawOverlay(HDC dc) {
+    if (!winner) return;
+    float ov = ovT - ovDelay();
+    if (ov <= 0) return;
+
+    int type = (winner == 3) ? 2 : (cpuWon() ? 1 : 0);      /* 0 victory, 1 defeat, 2 draw */
+    float pulse = 0.5f + 0.5f * sinf(t * 4);
+    COLORREF accent = type == 0 ? COL_GOLD : (type == 1 ? COL_RED : mix(COL_X, COL_O, 0.5f + 0.5f * sinf(t * 1.5f)));
+    COLORREF pbg = type == 1 ? RGB(30, 8, 18) : RGB(10, 12, 38);
+
+    /* gloomy rain + red pulsing frame when the player lost */
+    if (type == 1) {
+        for (int i = 0; i < 45; i++) {
+            float x = hash1(i) * WIN_W;
+            float y = fmodf(t * (300.f + hash1(i + 99) * 300.f) + hash1(i + 50) * WIN_H, (float)WIN_H);
+            line(dc, x, y, x - 3, y + 16, 1, mix(bgAt((int)y), COL_RED, 0.35f));
+        }
+        for (int k = 0; k < 3; k++)
+            rrect(dc, 2 + k * 5, 2 + k * 5, WIN_W - 2 - k * 5, WIN_H - 2 - k * 5, 10, 0,
+                  mix(bgAt(350), COL_RED, (0.5f - 0.14f * k) * (0.6f + 0.4f * pulse)), 4, 1);
+    }
+
+    /* the panel pops in */
+    float pop = easeOutBack(ov / 0.45f);
+    int hw = (int)(250 * pop), hh = (int)(220 * pop);
+    if (hw < 4 || hh < 4) return;
+    rrect(dc, 450 - hw - 6, 370 - hh - 6, 450 + hw + 6, 370 + hh + 6, 36, 0, mix(bgAt(370), accent, 0.18f), 3, 1);
+    rrect(dc, 450 - hw - 3, 370 - hh - 3, 450 + hw + 3, 370 + hh + 3, 33, 0, mix(bgAt(370), accent, 0.40f), 3, 1);
+    rrect(dc, 450 - hw, 370 - hh, 450 + hw, 370 + hh, 30, pbg, mix(RGB(40, 48, 110), accent, 0.6f + 0.4f * pulse), 3, 0);
+    if (ov < 0.45f) return;
+
+    float c = ov - 0.45f;                       /* time since the panel finished opening */
+    float tin = easeOut(c / 0.5f);
+    int sx = 0;                                 /* screen-shake when you lose */
+    if (type == 1 && c < 1.2f) sx = (int)(sinf(c * 70.f) * (1.2f - c) / 1.2f * 10.f);
+    int cx = 450 + sx;
+    int artY = 270 + (int)((1 - tin) * -120);
+    int ty   = 395 + (int)((1 - tin) * 140);
+    int sy   = 440 + (int)((1 - tin) * 140);
+    char buf[96];
+
+    if (type == 0) {
+        /* ---------- VICTORY ---------- */
+        for (int i = 0; i < 14; i++) {                         /* rotating sunburst */
+            float a = t * 0.5f + i * 2 * PI / 14;
+            line(dc, cx + cosf(a) * 55, artY + sinf(a) * 55, cx + cosf(a) * 112, artY + sinf(a) * 112,
+                 3, mix(pbg, COL_GOLD, 0.18f + 0.12f * sinf(t * 3 + i)));
+        }
+        for (int k = 0; k < 6; k++) {                          /* orbiting sparkles */
+            float a = t * 0.8f + k * PI / 3;
+            drawStar(dc, cx + (int)(cosf(a) * 135), artY + (int)(sinf(a) * 85),
+                     6 + 4 * sinf(t * 5 + k), t, COL_WHITE, COL_GOLD);
+        }
+        drawTrophy(dc, cx, artY + (int)(sinf(t * 3) * 4));
+        if (mode == MODE_PVP) {
+            sprintf(buf, "PLAYER %c WINS!", winner == 1 ? 'X' : 'O');
+            glowTextC(dc, fBig, buf, cx, ty, mix(COL_GOLD, COL_WHITE, pulse * 0.3f));
+            textC(dc, fSmall, "WHAT A MATCH!", cx, sy, COL_DIM);
+        } else {
+            glowTextC(dc, fTitle, "VICTORY!", cx, ty, mix(COL_GOLD, COL_WHITE, pulse * 0.3f));
+            textC(dc, fSmall, "YOU BEAT THE CPU!", cx, sy, COL_DIM);
+        }
+    } else if (type == 1) {
+        /* ---------- DEFEAT ---------- */
+        drawRobot(dc, cx, artY + 5);
+        int gl = hash1((int)(t * 14)) > 0.82f;                 /* random glitch flashes */
+        if (gl) {
+            int o = (int)((hash1((int)(t * 14) + 7) - 0.5f) * 16);
+            textC(dc, fTitle, "DEFEAT", cx + o - 4, ty, RGB(0, 230, 255));
+            textC(dc, fTitle, "DEFEAT", cx + o + 4, ty, RGB(255, 40, 120));
+        }
+        glowTextC(dc, fTitle, "DEFEAT", cx, ty, COL_RED);
+        textC(dc, fSmall, mode == MODE_HARD ? "THE IMPOSSIBLE CPU STRIKES AGAIN" : "THE CPU OUTSMARTED YOU. TRY AGAIN!",
+              cx, sy, COL_DIM);
+    } else {
+        /* ---------- DRAW ---------- */
+        float wob = sinf(t * 3) * 6.f;
+        for (int k = 0; k < 14; k++) {                         /* orbiting dots */
+            float a = t * 1.2f + k * 2 * PI / 14;
+            fillCircle(dc, cx + (int)(cosf(a) * 125), artY + (int)(sinf(a) * 70), 3,
+                       mix(pbg, accent, 0.3f + 0.7f * (k / 14.f)));
+        }
+        drawX(dc, cx - 70 + (int)wob, artY, 34, 1, COL_X, 1);
+        drawO(dc, cx + 70 - (int)wob, artY, 38, 1, COL_O, 1);
+        glowLine(dc, (float)(cx - 15), (float)(artY - 8), (float)(cx + 15), (float)(artY - 8), 4, COL_GOLD);
+        glowLine(dc, (float)(cx - 15), (float)(artY + 8), (float)(cx + 15), (float)(artY + 8), 4, COL_GOLD);
+        glowTextC(dc, fBig, "IT'S A DRAW!", cx, ty, mix(COL_GOLD, COL_WHITE, pulse * 0.3f));
+        textC(dc, fSmall, "EVENLY MATCHED - GO AGAIN!", cx, sy, COL_DIM);
+    }
+
+    /* score line */
+    if (mode == MODE_PVP) sprintf(buf, "X  %d   :   %d  O      DRAWS %d", scores[0], scores[1], scores[2]);
+    else                  sprintf(buf, "YOU  %d   :   %d  CPU      DRAWS %d", scores[0], scores[1], scores[2]);
+    textC(dc, fSmall, buf, 450, 480 + (int)((1 - tin) * 140), mix(COL_DIM, accent, 0.4f));
+
+    /* buttons slide up */
+    float bp = easeOut((c - 0.25f) / 0.4f);
+    for (int i = 0; i < 2; i++) drawBtn(dc, &ovBtns[i], 0, (int)((1 - bp) * 80), fSmall);
+}
+
+static void drawGame(HDC dc) {
+    drawPlanet(dc, 830, 635, 40, RGB(190, 255, 190), RGB(20, 70, 60), 0, 0);
+    drawMoon(dc, 830, 635, 40);
+    drawHeader(dc);
+
+    int slide = (int)((1 - easeOut(st / 0.6f)) * 300);
+    drawPanel(dc, 30 - slide, 190, 170, 200, mode == MODE_PVP ? "PLAYER X" : "YOU", scores[0], 1, winner == 0 && turn == 1);
+    drawPanel(dc, 700 + slide, 190, 170, 200, mode == MODE_PVP ? "PLAYER O" : "CPU", scores[1], 2, winner == 0 && turn == 2);
+    char ds[32]; sprintf(ds, "DRAWS: %d", scores[2]);
+    textC(dc, fSmall, ds, 450, 614, COL_DIM);
+
+    /* board frame */
+    rrect(dc, BOARD_X - 14, BOARD_Y - 14, BOARD_X + 3 * CELL + 14, BOARD_Y + 3 * CELL + 14, 30,
+          RGB(8, 9, 30), RGB(40, 50, 120), 3, 0);
+
+    int hov = (winner == 0 && humanTurn()) ? cellAt(mx, my) : -1;
+    for (int i = 0; i < 9; i++) {
+        float pop = easeOutBack((st - i * 0.04f) / 0.5f);
+        int half = (int)((CELL / 2 - 6) * pop);
+        if (half < 2) continue;
+        int cx = cellCX(i), cy = cellCY(i);
+        int isWin = (winner == 1 || winner == 2) && winLine >= 0 && winAnim > 0.3f &&
+                    (LINES[winLine][0] == i || LINES[winLine][1] == i || LINES[winLine][2] == i);
+        COLORREF border = RGB(45, 55, 125);
+        COLORREF fill = COL_CELL;
+        if (i == hov && !board[i]) { border = turn == 1 ? COL_X : COL_O; fill = mix(COL_CELL, border, 0.10f); }
+        if (isWin) { border = mix(COL_GOLD, COL_WHITE, 0.5f + 0.5f * sinf(t * 8)); fill = mix(COL_CELL, COL_GOLD, 0.12f); }
+        rrect(dc, cx - half, cy - half, cx + half, cy + half, 22, fill, border, isWin ? 4 : 2, 0);
+
+        int m = (int)(CELL * 0.26f * (isWin ? 1.f + 0.08f * sinf(t * 8) : 1.f));
+        if (board[i] == 1) drawX(dc, cx, cy, m, anim[i], COL_X, 1);
+        else if (board[i] == 2) drawO(dc, cx, cy, m + 4, anim[i], COL_O, 1);
+        else if (i == hov) {
+            COLORREF gc = mix(fill, turn == 1 ? COL_X : COL_O, 0.35f);
+            if (turn == 1) drawX(dc, cx, cy, m, 1, gc, 0); else drawO(dc, cx, cy, m + 4, 1, gc, 0);
+        }
+    }
+
+    /* winning line */
+    if ((winner == 1 || winner == 2) && winLine >= 0 && winAnim > 0) {
+        int a = LINES[winLine][0], c = LINES[winLine][2];
+        float x1 = (float)cellCX(a), y1 = (float)cellCY(a), x2 = (float)cellCX(c), y2 = (float)cellCY(c);
+        float dx = x2 - x1, dy = y2 - y1, len = sqrtf(dx * dx + dy * dy);
+        dx /= len; dy /= len;
+        x1 -= dx * 45; y1 -= dy * 45; x2 += dx * 45; y2 += dy * 45;
+        float p = easeOut(winAnim);
+        glowLine(dc, x1, y1, x1 + (x2 - x1) * p, y1 + (y2 - y1) * p, 7, COL_GOLD);
+    }
+
+    /* orbiting lights around the board */
+    for (int side = 0; side < 2; side++)
+        for (int k = 0; k < 16; k++) {
+            float x, y, u = t * 0.07f - k * 0.0055f + side * 0.5f;
+            perimPoint(u + 1.f, &x, &y);
+            COLORREF base = side ? COL_O : COL_X;
+            fillCircle(dc, (int)x, (int)y, k == 0 ? 5 : 4 - k / 6, mix(RGB(8, 9, 30), base, 1.f - k / 16.f));
+        }
+
+    /* bottom buttons slide up */
+    for (int i = 0; i < 4; i++) {
+        float p = easeOut((st - 0.3f - i * 0.08f) / 0.5f);
+        drawBtn(dc, &gameBtns[i], 0, (int)((1 - p) * 120), fSmall);
+    }
+
+    /* win / lose / draw screen on top of everything in the game */
+    drawOverlay(dc);
+}
+
+static void render(HDC dc) {
+    drawBackground(dc);
+    if (screen == SCR_MENU) drawMenu(dc); else drawGame(dc);
+    drawParticles(dc);
+}
+
+/* ============================================================
+ *                           INPUT
+ * ============================================================ */
+static void onClick(void) {
+    if (screen == SCR_MENU) {
+        for (int i = 0; i < 5; i++) if (hit(&menuBtns[i])) {
+            beep1(800, 40);
+            if (i == 4) PostMessage(hwnd, WM_CLOSE, 0, 0);
+            else startGame((Mode)i);
+            return;
+        }
+        return;
+    }
+    for (int i = 0; i < 4; i++) if (hit(&gameBtns[i])) {
+        beep1(800, 40);
+        if (i == 0) { roundNo--; startRound(); }
+        else if (i == 1) undoMove();
+        else if (i == 2) toMenu();
+        else soundOn = !soundOn;
+        return;
+    }
+    if (winner) {
+        if (overlayReady()) {                       /* buttons of the end screen */
+            for (int i = 0; i < 2; i++) if (hit(&ovBtns[i])) {
+                beep1(800, 40);
+                if (i == 0) startRound(); else toMenu();
+                return;
+            }
+        } else if (ovT < ovDelay() + 0.45f) {       /* skip the animation early */
+            startRound();
+        }
+        return;
+    }
+    if (!humanTurn()) return;
+    int c = cellAt(mx, my);
+    if (c >= 0 && !board[c]) place(c);
+}
+
+static void onKey(WPARAM k) {
+    if (screen == SCR_MENU) {
+        if (k >= '1' && k <= '4') startGame((Mode)(k - '1'));
+        else if (k == VK_ESCAPE) PostMessage(hwnd, WM_CLOSE, 0, 0);
+        return;
+    }
+    switch (k) {
+        case 'R': roundNo--; startRound(); break;
+        case 'U': undoMove(); break;
+        case 'M': case VK_ESCAPE: toMenu(); break;
+        case 'S': soundOn = !soundOn; break;
+        case VK_SPACE: case VK_RETURN: if (winner) startRound(); break;
+    }
+}
+
+static HFONT mkFont(int h) {
+    return CreateFontA(h, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+}
+
+/* screen pixel -> 900x700 game coordinates (needed because of fullscreen scaling) */
+static void setMouse(LPARAM lp) {
+    mx = (int)(((float)((short)LOWORD(lp) - offX)) / scl);
+    my = (int)(((float)((short)HIWORD(lp) - offY)) / scl);
+}
+
+/* stretch the 900x700 back buffer onto the screen, keeping aspect ratio */
+static void present(HDC dc) {
+    int dw = (int)(WIN_W * scl), dh = (int)(WIN_H * scl);
+    SetStretchBltMode(dc, COLORONCOLOR);
+    SetBrushOrgEx(dc, 0, 0, NULL);
+    StretchBlt(dc, offX, offY, dw, dh, mem, 0, 0, WIN_W, WIN_H, SRCCOPY);
+}
+
+static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        HDC wdc = GetDC(h);
+        mem = CreateCompatibleDC(wdc);
+        bmp = CreateCompatibleBitmap(wdc, WIN_W, WIN_H);
+        SelectObject(mem, bmp);
+        bgDC = CreateCompatibleDC(wdc);
+        bgBmp = CreateCompatibleBitmap(wdc, WIN_W, WIN_H);
+        SelectObject(bgDC, bgBmp);
+        for (int y = 0; y < WIN_H; y += 4) {
+            RECT r = { 0, y, WIN_W, y + 4 };
+            HBRUSH b = CreateSolidBrush(bgAt(y));
+            FillRect(bgDC, &r, b); DeleteObject(b);
+        }
+        ReleaseDC(h, wdc);
+        SetBkMode(mem, TRANSPARENT);
+        fTitle = mkFont(64); fBig = mkFont(38); fMid = mkFont(24); fSmall = mkFont(17); fScore = mkFont(60);
+        return 0;
+    }
+    case WM_MOUSEMOVE:   setMouse(lp); return 0;
+    case WM_LBUTTONDOWN: setMouse(lp); onClick(); return 0;
+    case WM_KEYDOWN:     onKey(wp); return 0;
+    case WM_ERASEBKGND:  return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        PatBlt(dc, 0, 0, scrW, scrH, BLACKNESS);      /* black bars around the game */
+        present(dc);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_DESTROY:
+        DeleteObject(bmp); DeleteDC(mem);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProc(h, msg, wp, lp);
+}
+
+/* ============================================================
+ *                             MAIN
+ * ============================================================ */
+int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
+    (void)hp; (void)cmd; (void)show;
+    srand((unsigned)time(NULL));
+
+    /* make Windows report the real screen resolution (no DPI scaling blur) */
+    {
+        typedef BOOL (WINAPI *DpiFn)(void);
+        HMODULE u = GetModuleHandleA("user32.dll");
+        DpiFn f = u ? (DpiFn)GetProcAddress(u, "SetProcessDPIAware") : NULL;
+        if (f) f();
+    }
+
+    for (int i = 0; i < NSTARS; i++) {
+        stars[i].x = frand() * WIN_W; stars[i].y = frand() * WIN_H;
+        stars[i].speed = 6 + frand() * 50;
+        stars[i].size = 0.6f + stars[i].speed / 22.f;
+        stars[i].phase = frand() * 6.28f;
+    }
+
+    /* fullscreen size + scale to fit (aspect ratio kept) */
+    scrW = GetSystemMetrics(SM_CXSCREEN);
+    scrH = GetSystemMetrics(SM_CYSCREEN);
+    {
+        float sxs = (float)scrW / WIN_W, sys = (float)scrH / WIN_H;
+        scl = sxs < sys ? sxs : sys;
+        offX = (scrW - (int)(WIN_W * scl)) / 2;
+        offY = (scrH - (int)(WIN_H * scl)) / 2;
+    }
+
+    WNDCLASSA wc; memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = WndProc; wc.hInstance = hi;
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+    wc.lpszClassName = "SpaceTTT";
+    RegisterClassA(&wc);
+
+    /* borderless popup window covering the whole screen */
+    hwnd = CreateWindowExA(WS_EX_APPWINDOW, "SpaceTTT", "Space Tic Tac Toe - PF Lab Project",
+                           WS_POPUP, 0, 0, scrW, scrH, NULL, NULL, hi, NULL);
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
+    UpdateWindow(hwnd);
+    {
+        HDC d = GetDC(hwnd);
+        PatBlt(d, 0, 0, scrW, scrH, BLACKNESS);
+        ReleaseDC(hwnd, d);
+    }
+
+    MSG msg; int run = 1;
+    DWORD last = GetTickCount();
+    while (run) {
+        while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) run = 0;
+            TranslateMessage(&msg); DispatchMessage(&msg);
+        }
+        if (!run) break;
+        DWORD now = GetTickCount();
+        float dt = (now - last) / 1000.f; last = now;
+        if (dt > 0.05f) dt = 0.05f;
+        update(dt);
+        render(mem);
+        HDC wdc = GetDC(hwnd);
+        present(wdc);
+        ReleaseDC(hwnd, wdc);
+        Sleep(10);
+    }
+    return 0;
+}
+
+
+int main(void) {
+    return WinMain(GetModuleHandle(NULL), NULL, GetCommandLineA(), SW_SHOWDEFAULT);
+}
